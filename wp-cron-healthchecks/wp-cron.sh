@@ -1,229 +1,187 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# Run WordPress cron tasks via WP-CLI, monitored by healthchecks.io.
+# Single-site and multisite are handled by the SAME code path.
+#
+# Pinging strategy (one /start, one final ping):
+#   /start            -> marks beginning (for runtime measurement)
+#   /<exit_code>      -> 0 = success, 1..255 = failure, with the cron log as body
+# No double-ping, no separate /fail except for pre-run bootstrap errors.
 
-# Script to run WordPress cron tasks via WP-CLI
-# Compatible with healthchecks.io for monitoring
+set -euo pipefail
 
-show_help() {
-    echo "Usage: $0 [options]"
-    echo "Options:"
-    echo "  -p, --path      Path to WordPress installation (default: current directory)"
-    echo "  -c, --cli       WP-CLI command to use (default: 'wp')"
-    echo "  -u, --url       WordPress URL (optional, for multisite installations)"
-    echo "  -q, --quiet     Suppress output except for errors"
-    echo "  -H, --hc-url    Healthchecks.io ping URL (required)"
-    echo "  -t, --timeout   Maximum execution time in seconds (default: 300)"
-    echo "  -h, --help      Display this help"
-    exit 0
-}
-
+# --- Logging (stderr, so it never pollutes captured cron output) -------------
 log() {
-    local level="$1"
-    local message="$2"
+    local level="$1" message="$2"
     if [ "$QUIET_MODE" != "true" ] || [ "$level" = "ERROR" ]; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $message"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $message" >&2
     fi
 }
 
-# Defaults
+show_help() {
+    cat <<'EOF'
+Usage: wp-cron-runner.sh [options]
+Options:
+  -p, --path      Path to WordPress installation (default: current directory)
+  -c, --cli       WP-CLI command (default: 'wp'; may be multi-word, e.g. "php wp-cli.phar")
+  -u, --url       WordPress URL (forces a single site; skips multisite detection)
+  -q, --quiet     Suppress non-error output
+  -H, --hc-url    Healthchecks.io ping URL (required)
+  -t, --timeout   Max execution time per site in seconds (default: 300)
+  -l, --logfile   Append full log to this file (optional)
+  -h, --help      Display this help
+EOF
+    exit 0
+}
+
+# --- Defaults ----------------------------------------------------------------
 WP_PATH="."
 WP_CLI="wp"
 WP_URL=""
 QUIET_MODE="false"
 HC_URL=""
 TIMEOUT=300
+LOGFILE=""
 
-# Parse args
+# --- Arg parsing -------------------------------------------------------------
 while [[ $# -gt 0 ]]; do
-    key="$1"
-    case $key in
-        -p|--path)
-            WP_PATH="$2"
-            shift 2
-            ;;
-        -c|--cli)
-            WP_CLI="$2"
-            shift 2
-            ;;
-        --cli=*)
-            WP_CLI="${1#*=}"
-            shift
-            ;;
-        -u|--url)
-            WP_URL="$2"
-            shift 2
-            ;;
-        --url=*)
-            WP_URL="${1#*=}"
-            shift
-            ;;
-        -q|--quiet)
-            QUIET_MODE="true"
-            shift
-            ;;
-        -H|--hc-url)
-            HC_URL="$2"
-            shift 2
-            ;;
-        --hc-url=*)
-            HC_URL="${1#*=}"
-            shift
-            ;;
-        -t|--timeout)
-            TIMEOUT="$2"
-            shift 2
-            ;;
-        --timeout=*)
-            TIMEOUT="${1#*=}"
-            shift
-            ;;
-        -h|--help)
-            show_help
-            ;;
-        *)
-            echo "Unknown option: $1"
-            show_help
-            ;;
+    case "$1" in
+        -p|--path)     WP_PATH="${2:?--path requires a value}"; shift 2 ;;
+        --path=*)      WP_PATH="${1#*=}"; shift ;;
+        -c|--cli)      WP_CLI="${2:?--cli requires a value}"; shift 2 ;;
+        --cli=*)       WP_CLI="${1#*=}"; shift ;;
+        -u|--url)      WP_URL="${2:?--url requires a value}"; shift 2 ;;
+        --url=*)       WP_URL="${1#*=}"; shift ;;
+        -q|--quiet)    QUIET_MODE="true"; shift ;;
+        -H|--hc-url)   HC_URL="${2:?--hc-url requires a value}"; shift 2 ;;
+        --hc-url=*)    HC_URL="${1#*=}"; shift ;;
+        -t|--timeout)  TIMEOUT="${2:?--timeout requires a value}"; shift 2 ;;
+        --timeout=*)   TIMEOUT="${1#*=}"; shift ;;
+        -l|--logfile)  LOGFILE="${2:?--logfile requires a value}"; shift 2 ;;
+        --logfile=*)   LOGFILE="${1#*=}"; shift ;;
+        -h|--help)     show_help ;;
+        *)             echo "Unknown option: $1" >&2; show_help ;;
     esac
 done
 
-if [ ! -d "$WP_PATH" ]; then
-    log "ERROR" "WordPress path '$WP_PATH' does not exist or is not a directory."
-    exit 1
+# --- Validation --------------------------------------------------------------
+[ -d "$WP_PATH" ] || { log ERROR "WordPress path '$WP_PATH' is not a directory."; exit 1; }
+[ -n "$HC_URL" ]  || { log ERROR "Healthchecks.io URL is required (-H/--hc-url)."; exit 1; }
+
+# Split WP_CLI so multi-word commands ("php wp-cli.phar") work safely.
+read -ra WP_CLI_ARR <<< "$WP_CLI"
+command -v "${WP_CLI_ARR[0]}" &>/dev/null \
+    || { log ERROR "WP-CLI binary '${WP_CLI_ARR[0]}' not found."; exit 1; }
+
+command -v timeout &>/dev/null \
+    || { log ERROR "'timeout' (coreutils) is required but not found."; exit 1; }
+
+# --- Anti-overlap lock (per WordPress install) -------------------------------
+LOCK_FILE="${TMPDIR:-/tmp}/wp-cron-$(printf '%s' "$WP_PATH" | md5sum | cut -c1-12).lock"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    log INFO "Another run is already in progress for '$WP_PATH'. Skipping."
+    exit 0
 fi
 
-if ! command -v $WP_CLI &> /dev/null && [[ ! "$WP_CLI" == *" "* ]]; then
-    log "ERROR" "WP-CLI command '$WP_CLI' not found. Please install WP-CLI or provide the correct command."
-    exit 1
-fi
+# --- Healthchecks.io ping (never logs the UUID) ------------------------------
+hc_ping() {
+    local suffix="$1" data="${2:-}"
+    local url="${HC_URL}${suffix}"
+    log INFO "Pinging Healthchecks.io (suffix: '${suffix:-<none>}')"
+    if [ -n "$data" ]; then
+        curl -fsS -m 10 --retry 3 --data-raw "$data" -o /dev/null "$url" \
+            || log ERROR "Healthchecks.io ping failed (suffix: '${suffix}')"
+    else
+        curl -fsS -m 10 --retry 3 -o /dev/null "$url" \
+            || log ERROR "Healthchecks.io ping failed (suffix: '${suffix}')"
+    fi
+}
 
-if [ -z "$HC_URL" ]; then
-    log "ERROR" "Healthchecks.io ping URL is required. Use -H or --hc-url."
-    exit 1
-fi
-
-WP_COMMAND="$WP_CLI --path=$WP_PATH"
-if [ -n "$WP_URL" ]; then
-    WP_COMMAND="$WP_COMMAND --url=$WP_URL"
-fi
-
-log "INFO" "Starting WordPress cron execution..."
-log "INFO" "Using WP-CLI command: $WP_COMMAND"
-log "INFO" "WordPress path: $WP_PATH"
-
+# --- Run cron for one site; prints cron output to stdout, returns exit code ---
 run_cron_for_site() {
     local site_url="$1"
-    local start_time end_time duration exit_code
-    log "INFO" "Running cron for site: $site_url"
-    if [ -n "$site_url" ]; then
-        local CMD="$WP_CLI --path=$WP_PATH --url=$site_url cron event run --due-now --no-color"
-    else
-        local CMD="$WP_CLI --path=$WP_PATH cron event run --due-now --no-color"
-    fi
+    local start_time end_time duration exit_code out
+    local label="${site_url:-<single>}"
+    log INFO "Running cron for: $label"
+
+    local -a cmd=(timeout "$TIMEOUT" "${WP_CLI_ARR[@]}" --path="$WP_PATH")
+    [ -n "$site_url" ] && cmd+=(--url="$site_url")
+    cmd+=(cron event run --due-now --no-color)
+
     start_time=$(date +%s)
-    # Capture output and exit code
-    local m
-    m=$($CMD 2>&1)
-    exit_code=$?
+    if out=$("${cmd[@]}" 2>&1); then
+        exit_code=0
+    else
+        exit_code=$?
+    fi
     end_time=$(date +%s)
     duration=$((end_time - start_time))
-    # Limit message to 10kb (healthchecks.io limit)
-    local m_10k
-    m_10k=$(echo "$m" | tail --bytes=10000)
-    # Send log to healthchecks.io with exit code
-    if [ -n "$HC_URL" ]; then
-        local hc_url="${HC_URL}/${exit_code}"
-        log "INFO" "Sending log to Healthchecks.io: $hc_url"
-        curl -fsS -m 10 --retry 5 --data "$m_10k" -o /dev/null "$hc_url" || log "ERROR" "Failed to send log to $hc_url"
-    fi
-    # Save full log to file if LOGFILE is set
-    if [ -n "$LOGFILE" ]; then
-        echo "$m" >> "$LOGFILE"
-    fi
-    if [ $exit_code -eq 0 ]; then
-        log "INFO" "WordPress cron executed successfully for $site_url in $duration seconds."
-        return 0
+
+    if [ "$exit_code" -eq 0 ]; then
+        log INFO "OK: $label in ${duration}s"
+    elif [ "$exit_code" -eq 124 ]; then
+        log ERROR "TIMEOUT: $label after ${TIMEOUT}s"
     else
-        if [ $exit_code -eq 124 ]; then
-            log "ERROR" "WordPress cron execution timed out for $site_url after $TIMEOUT seconds."
-        else
-            log "ERROR" "WordPress cron execution failed for $site_url with exit code $exit_code after $duration seconds."
-        fi
-        return $exit_code
+        log ERROR "FAILED: $label (exit ${exit_code}, ${duration}s)"
     fi
+
+    printf '%s\n' "$out"
+    return "$exit_code"
 }
 
-# Function to send check-in to Healthchecks.io
-send_hc_ping() {
-    local suffix="$1"
-    local log_data="$2"
-    if [ -n "$HC_URL" ]; then
-        local url="$HC_URL$suffix"
-        log "INFO" "Pinging Healthchecks.io: $url"
-        if [ -n "$log_data" ]; then
-            curl -fsS -m 10 --retry 5 --data "$log_data" -o /dev/null "$url" || log "ERROR" "Failed to send log to $url"
-        else
-            curl -fsS --retry 3 "$url" >/dev/null 2>&1 || log "ERROR" "Failed to ping $url"
-        fi
-    fi
-}
-
-# Main execution logic
-send_hc_ping "/start"
+# --- Resolve the list of sites to process ------------------------------------
+declare -a SITES=()
+hc_ping "/start"
 
 if [ -n "$WP_URL" ]; then
-    # Single site or specific site in multisite
-    if run_cron_for_site "$WP_URL"; then
-        send_hc_ping ""
-        exit 0
-    else
-        send_hc_ping "/fail"
-        exit 1
-    fi
+    SITES=("$WP_URL")
 else
-    # Detect if multisite
-    IS_MULTISITE=$($WP_CLI --path=$WP_PATH eval 'echo is_multisite() ? "yes" : "no";' 2>/dev/null)
-    if [ "$IS_MULTISITE" = "yes" ]; then
-        log "INFO" "Multisite detected. Running cron for all sites."
-        SITE_URLS=$($WP_CLI --path=$WP_PATH site list --field=url 2>/dev/null)
-        EXIT_CODE=0
-        COMBINED_LOG=""
-        # Declare variables outside the loop
-        site_log=""
-        site_exit_code=0
-        for site_url in $SITE_URLS; do
-            # Capture output and exit code for each site
-            site_log=$($WP_CLI --path=$WP_PATH --url=$site_url cron event run --due-now --no-color 2>&1)
-            site_exit_code=$?
-            if [ $site_exit_code -ne 0 ]; then
-                EXIT_CODE=1
+    IS_MULTISITE=""
+    IS_MULTISITE=$("${WP_CLI_ARR[@]}" --path="$WP_PATH" \
+        eval 'echo is_multisite() ? "yes" : "no";' 2>/dev/null) || true
+
+    case "$IS_MULTISITE" in
+        yes)
+            log INFO "Multisite detected. Running cron for all sites."
+            mapfile -t SITES < <("${WP_CLI_ARR[@]}" --path="$WP_PATH" \
+                site list --field=url 2>/dev/null) || true
+            if [ "${#SITES[@]}" -eq 0 ]; then
+                log ERROR "Multisite detected but site list is empty/failed."
+                hc_ping "/fail" "Multisite site list returned no URLs"
+                exit 1
             fi
-            COMBINED_LOG="${COMBINED_LOG}--- Site: $site_url ---\n$site_log\n"
-        done
-        # Limit combined log to 10kb
-        COMBINED_LOG_10K=$(echo -e "$COMBINED_LOG" | tail --bytes=10000)
-        # Send single ping with combined log
-        if [ -n "$HC_URL" ]; then
-            hc_url="${HC_URL}/${EXIT_CODE}"
-            log "INFO" "Sending combined log to Healthchecks.io: $hc_url"
-            send_hc_ping "/${EXIT_CODE}" "$COMBINED_LOG_10K"
-        fi
-        # Save full combined log if LOGFILE is set
-        if [ -n "$LOGFILE" ]; then
-            echo -e "$COMBINED_LOG" >> "$LOGFILE"
-        fi
-        if [ $EXIT_CODE -eq 0 ]; then
-            exit 0
-        else
+            ;;
+        no)
+            SITES=("")
+            ;;
+        *)
+            # Empty/garbage => WP could not bootstrap (DB down, fatal at boot...).
+            # Surface it instead of silently running a single-site cron.
+            log ERROR "WordPress bootstrap failed (multisite check returned '$IS_MULTISITE')."
+            hc_ping "/fail" "WordPress bootstrap failed during multisite detection"
             exit 1
-        fi
-    else
-        # Single site
-        if run_cron_for_site ""; then
-            send_hc_ping ""
-            exit 0
-        else
-            send_hc_ping "/fail"
-            exit 1
-        fi
-    fi
-fi 
+            ;;
+    esac
+fi
+
+# --- Execute -----------------------------------------------------------------
+EXIT_CODE=0
+COMBINED=""
+for site in "${SITES[@]}"; do
+    set +e
+    site_out=$(run_cron_for_site "$site")
+    rc=$?
+    set -e
+    [ "$rc" -ne 0 ] && EXIT_CODE=1
+    COMBINED+="--- Site: ${site:-<single>} (exit ${rc}) ---"$'\n'"${site_out}"$'\n'
+done
+
+# Persist full log if requested
+[ -n "$LOGFILE" ] && printf '%s' "$COMBINED" >> "$LOGFILE"
+
+# Final ping: exit code + log body (trimmed to HC's 10kB limit; -c is POSIX)
+COMBINED_10K=$(printf '%s' "$COMBINED" | tail -c 10000)
+hc_ping "/${EXIT_CODE}" "$COMBINED_10K"
+
+exit "$EXIT_CODE"
