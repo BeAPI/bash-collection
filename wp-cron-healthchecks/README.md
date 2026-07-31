@@ -12,7 +12,7 @@ Script Bash pour exécuter les tâches cron WordPress via WP-CLI, avec support d
 
 - `-p, --path`      : Chemin vers l'installation WordPress (défaut : répertoire courant)
 - `-c, --cli`       : Commande WP-CLI à utiliser (défaut : `wp`)
-- `-u, --url`       : URL WordPress (pour multisite, optionnel)
+- `-u, --url`       : WordPress URL, ⚠️ désactive la detection du multisite et execute les crons d'un site en particulier (optionnel)
 - `-q, --quiet`     : Mode silencieux (seulement les erreurs)
 - `-H, --hc-url`    : URL de ping Healthchecks.io (obligatoire)
 - `-t, --timeout`   : Temps max d'exécution en secondes (défaut : 300)
