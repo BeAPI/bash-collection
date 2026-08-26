@@ -144,10 +144,16 @@ else
     case "$IS_MULTISITE" in
         yes)
             log INFO "Multisite detected. Running cron for all sites."
-            mapfile -t SITES < <("${WP_CLI_ARR[@]}" --path="$WP_PATH" \
-                site list --field=url 2>/dev/null) || true
-            if [ "${#SITES[@]}" -eq 0 ]; then
+            site_list_out=""
+            site_list_rc=0
+            site_list_out=$("${WP_CLI_ARR[@]}" --path="$WP_PATH" \
+                site list --field=url 2>&1) || site_list_rc=$?
+            while IFS= read -r site_url; do
+                [ -n "$site_url" ] && SITES+=("$site_url")
+            done <<< "$site_list_out"
+            if [ "$site_list_rc" -ne 0 ] || [ "${#SITES[@]}" -eq 0 ]; then
                 log ERROR "Multisite detected but site list is empty/failed."
+                [ -n "$site_list_out" ] && log ERROR "WP-CLI output: $site_list_out"
                 hc_ping "/fail" "Multisite site list returned no URLs"
                 exit 1
             fi
